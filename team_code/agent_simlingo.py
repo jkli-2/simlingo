@@ -805,30 +805,46 @@ class LingoAgent(autonomous_agent.AutonomousAgent):
         Used for waypoint predictions
         """
         assert route_waypoints.size(0) == 1
-        route_waypoints = route_waypoints[0].data.cpu().numpy()
-        speed = velocity[0].data.cpu().numpy()
-        speed_waypoints = speed_waypoints[0].data.cpu().numpy()
 
-        # m / s required to drive
+        # --- Coerce tensors to numpy then to Python scalars/arrays deterministically ---
+        route_waypoints = route_waypoints[0].detach().cpu().numpy()
+        # velocity may come as shape () or (1,) ndarray; squeeze then float
+        speed = float(np.asarray(velocity[0].detach().cpu().numpy()).squeeze())
+        speed_waypoints = np.asarray(speed_waypoints[0].detach().cpu().numpy())
+
+        # --- Compute desired speed robustly from speed_waypoints horizon ---
+        # Use indices based on fps and dilation, but clamp to valid range
         one_second = int(self.config.carla_fps // (self.config.wp_dilation * self.config.data_save_freq))
-        half_second = one_second // 2
-        desired_speed = np.linalg.norm(speed_waypoints[half_second - 2] - speed_waypoints[one_second - 2]) * 2.0
+        half_second = max(1, one_second // 2)
 
-        brake = ((desired_speed < self.config.brake_speed) or ((speed / desired_speed) > self.config.brake_ratio))
+        n = len(speed_waypoints)
+        # Ensure we have enough waypoints; fallback to nearest valid indices
+        i1 = np.clip(half_second - 2, 0, n - 1)
+        i2 = np.clip(one_second - 2,   0, n - 1)
 
-        delta = np.clip(desired_speed - speed, 0.0, self.config.clip_delta)
-        throttle = self.speed_controller.step(delta)
-        throttle = np.clip(throttle, 0.0, self.config.clip_throttle)
+        # The speed_waypoints entries might be vectors (e.g., vx, vy). Use norm of their diff.
+        # Result is a scalar speed estimate (m/s) over ~0.5s horizon, doubled as in your original.
+        desired_speed = float(np.linalg.norm(speed_waypoints[i1] - speed_waypoints[i2]) * 2.0)
+
+        # --- Brake logic (avoid division by zero and NaNs) ---
+        eps = 1e-6
+        speed_ratio = (speed / max(desired_speed, eps)) if desired_speed > eps else float("inf")
+        brake = (desired_speed < float(self.config.brake_speed)) or (speed_ratio > float(self.config.brake_ratio))
+
+        # --- PID input must be a scalar float ---
+        delta = float(np.clip(desired_speed - speed, 0.0, float(self.config.clip_delta)))
+        throttle = float(self.speed_controller.step(delta))  # PID sees a float error only
+        throttle = float(np.clip(throttle, 0.0, float(self.config.clip_throttle)))
         throttle = throttle if not brake else 0.0
 
+        # --- Lateral control ---
         route_interp = self.interpolate_waypoints(route_waypoints.squeeze())
-
-        steer = self.turn_controller.step(route_interp, speed)
-
-        steer = np.clip(steer, -1.0, 1.0)
+        steer = float(self.turn_controller.step(route_interp, speed))
+        steer = float(np.clip(steer, -1.0, 1.0))
         steer = round(steer, 3)
 
         return steer, throttle, brake
+
     
     # In: Waypoints NxD
     # Out: Waypoints NxD equally spaced 0.1 across D
